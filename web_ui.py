@@ -7,9 +7,11 @@
   默认访问：http://127.0.0.1:8765
 """
 from __future__ import annotations
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import sys
 import threading
 import time
@@ -26,12 +28,12 @@ from agent_demo import (
     UNIQUES_PATH,
     ModDatabase,
     build_system_prompt,
-    call_chat_api,
     dispatch_tool,
     load_dotenv,
     load_runtime_settings,
     save_runtime_settings,
 )
+from agent_loop import run_tool_loop
 from multi_agent import run_multi_agent
 from updater import apply_update, check_for_update, get_local_version
 
@@ -51,6 +53,53 @@ PROGRESS_LOCK = threading.Lock()
 REQUEST_PROGRESS: dict[str, list[str]] = {}
 UPDATE_LOCK = threading.Lock()
 UPDATE_STATE: dict = {"running": False, "status": "", "error": "", "done": False, "result": None}
+
+# ---------------------------------------------------------------------------
+# 本地 API 安全护栏
+# - SESSION_TOKEN：每次启动随机生成，只注入到本服务返回的 HTML 中；所有 POST 必须携带。
+#   其他网站无法读取该页面内容，因此拿不到 token，也就无法跨站调用本地 API（CSRF）。
+# - Host 白名单：防御 DNS 重绑定（恶意域名解析到 127.0.0.1 后伪装成同源）。
+# - Origin 校验 + 强制 application/json：拒绝跨站表单 / text/plain 等免预检请求。
+# ---------------------------------------------------------------------------
+SESSION_TOKEN = secrets.token_urlsafe(32)
+TOKEN_HEADER = "X-P2F-Token"
+MAX_BODY_BYTES = 8 * 1024 * 1024
+ALLOWED_HOSTS: set[str] = set()
+
+
+def configure_allowed_hosts(port: int) -> None:
+    ALLOWED_HOSTS.clear()
+    ALLOWED_HOSTS.update({f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"})
+
+
+configure_allowed_hosts(int(os.environ.get("PORT", "8765")))
+
+
+def _norm_url(u: str) -> str:
+    return (u or "").strip().rstrip("/").lower()
+
+
+def resolve_llm_endpoint(body: dict) -> tuple[str, str, str | None]:
+    """
+    解析本次请求使用的 (api_key, base_url, error)。
+    安全规则：.env 中的 API Key 只允许发往 .env 中配置的 BASE_URL。
+    请求体自带 Key 时才允许自定义 base_url，避免 Key 被转发到任意第三方地址。
+    """
+    env_key = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+    env_base = os.environ.get("BASE_URL") or os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com/v1")
+    body_key = (body.get("api_key") or "").strip()
+    body_base = (body.get("base_url") or "").strip()
+
+    if body_key:
+        return body_key, (body_base or env_base), None
+    if not env_key:
+        return "", "", "请先在左下角「API 设置」填入 API Key（或在 .env 中配置 API_KEY）"
+    if body_base and _norm_url(body_base) != _norm_url(env_base):
+        return "", "", (
+            f"使用 .env 中的 API Key 时只能请求 .env 配置的 BASE_URL（{env_base}）。"
+            "如需切换服务商，请在设置中心同时填写该服务商的 API Key。"
+        )
+    return env_key, env_base, None
 
 
 def _schedule_self_restart(delay: float = 1.2):
@@ -88,114 +137,23 @@ def run_chat(
 ) -> dict:
     # 每次对话动态读取最新 custom_logic.md 与 runtime_settings，修改后立即生效
     rs = load_runtime_settings()
-    if max_steps is None:
-        max_steps = rs["single_max_steps"]
-    messages = [{"role": "system", "content": build_system_prompt(concise=concise)}] + user_messages
-    tool_trace = []
-    tool_skills = {}
-    last_passive_path = None
-    for step in range(max_steps):
-        if request_id and request_id in CANCELLED_REQUESTS:
-            CANCELLED_REQUESTS.discard(request_id)
-            return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
-        tc_mode = "required" if (step == 0 and rs["require_tool_first"]) else "auto"
-        data = call_chat_api(base_url, api_key, model, messages, TOOLS, tool_choice=tc_mode)
-        if request_id and request_id in CANCELLED_REQUESTS:
-            CANCELLED_REQUESTS.discard(request_id)
-            return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
-        msg = data["choices"][0]["message"]
-        messages.append(msg)
-        tool_calls = msg.get("tool_calls")
-        if not tool_calls:
-            return {
-                "reply": msg.get("content", ""),
-                "tool_trace": tool_trace,
-                "tool_skills": list(tool_skills.values()),
-                "passive_path": last_passive_path,
-            }
-        for tc in tool_calls:
-            if request_id and request_id in CANCELLED_REQUESTS:
-                CANCELLED_REQUESTS.discard(request_id)
-                return {"reply": "", "tool_trace": tool_trace, "cancelled": True}
-            fn_name = tc["function"]["name"]
-            fn_args = json.loads(tc["function"].get("arguments") or "{}")
-            push_progress(request_id, f"[单 Agent] 调用 {fn_name}…")
-            result_str = dispatch_tool(DB, fn_name, fn_args)
-            result_obj = json.loads(result_str)
-            if fn_name == "shortest_passive_path" and not result_obj.get("error"):
-                last_passive_path = result_obj
-            # 精简摘要给前端展示
-            summary = {}
-            if fn_name == "search_mods":
-                summary = {
-                    "matched_raw_rows": result_obj.get("matched_raw_rows", 0),
-                    "grouped_count": result_obj.get("grouped_count", 0),
-                }
-            elif fn_name == "calc_mod_probability":
-                summary = {
-                    "pool_mod_count": result_obj.get("pool_mod_count", 0),
-                    "total_weight": result_obj.get("total_weight", 0),
-                    "combined_probability_pct": result_obj.get("combined_probability_pct"),
-                }
-            elif fn_name in ("search_uniques", "search_keywords"):
-                summary = {
-                    "matched_count": result_obj.get("matched_count", 0),
-                }
-            elif fn_name == "get_skill_detail":
-                if result_obj.get("slug") and result_obj.get("name"):
-                    tool_skills[result_obj["slug"]] = {
-                        "slug": result_obj["slug"],
-                        "name": result_obj["name"],
-                        "category": result_obj.get("category", ""),
-                    }
-                summary = {
-                    "name": result_obj.get("name"),
-                    "level_rows": len((result_obj.get("level_effect") or {}).get("rows") or []),
-                    "supported_by": len(result_obj.get("supported_by_names") or []),
-                }
-            elif fn_name == "rank_skills_by_level":
-                top = result_obj.get("top_items") or []
-                for it in top:
-                    if it.get("slug") and it.get("name"):
-                        tool_skills[it["slug"]] = {
-                            "slug": it["slug"],
-                            "name": it["name"],
-                            "category": it.get("category", ""),
-                        }
-                summary = {
-                    "scanned_gems": result_obj.get("scanned_gems", 0),
-                    "matched_count": result_obj.get("matched_count", 0),
-                    "top1": f"{top[0]['name']} ({top[0]['metric_value']})" if top else "-",
-                }
-            elif fn_name == "search_skills":
-                for it in (result_obj.get("items") or []):
-                    if it.get("slug") and it.get("name"):
-                        tool_skills[it["slug"]] = {
-                            "slug": it["slug"],
-                            "name": it["name"],
-                            "category": it.get("category", ""),
-                        }
-                summary = {"matched_count": result_obj.get("matched_count", 0)}
-            elif fn_name == "search_mechanism":
-                for it in (result_obj.get("skills") or []):
-                    if it.get("slug") and it.get("name"):
-                        tool_skills[it["slug"]] = {
-                            "slug": it["slug"],
-                            "name": it["name"],
-                            "category": it.get("category", ""),
-                        }
-                summary = {
-                    "unique_matched_count": result_obj.get("unique_matched_count", 0),
-                    "mod_matched_count": result_obj.get("mod_matched_count", 0),
-                    "skill_matched_count": result_obj.get("skill_matched_count", 0),
-                }
-            tool_trace.append({"name": fn_name, "args": fn_args, "summary": summary})
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "content": result_str,
-            })
-    return {"reply": "（工具调用轮次超过上限，请缩小问题范围后重试）", "tool_trace": tool_trace}
+    messages = [{"role": "system", "content": build_system_prompt(concise=concise)}] + list(user_messages)
+    res = run_tool_loop(
+        DB, messages, TOOLS,
+        base_url=base_url, api_key=api_key, model=model,
+        max_steps=max_steps or rs["single_max_steps"],
+        require_tool_first=rs["require_tool_first"],
+        is_cancelled=lambda: bool(request_id and request_id in CANCELLED_REQUESTS),
+        on_tool=lambda n, a: push_progress(request_id, f"[单 Agent] 调用 {n}…"),
+    )
+    if res.cancelled:
+        return {"reply": "", "tool_trace": res.tool_trace, "cancelled": True}
+    return {
+        "reply": res.reply,
+        "tool_trace": res.tool_trace,
+        "tool_skills": list(res.tool_skills.values()),
+        "passive_path": res.passive_path,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -212,14 +170,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
+        if length > MAX_BODY_BYTES:
+            raise ValueError("请求体过大")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return obj
+
+    def _host_ok(self) -> bool:
+        return (self.headers.get("Host") or "").strip().lower() in ALLOWED_HOSTS
+
+    def _guard_post(self) -> bool:
+        """POST 安全校验，失败时已写回 403/415，返回 False。"""
+        if not self._host_ok():
+            self._send_json({"error": "非法 Host，请通过 http://127.0.0.1 访问", "code": "bad_host"}, 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            o = urllib.parse.urlparse(origin)
+            if o.scheme != "http" or o.netloc.lower() not in ALLOWED_HOSTS:
+                self._send_json({"error": "拒绝跨站请求", "code": "bad_origin"}, 403)
+                return False
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json({"error": "Content-Type 必须为 application/json", "code": "bad_content_type"}, 415)
+            return False
+        token = self.headers.get(TOKEN_HEADER) or ""
+        if not hmac.compare_digest(token.encode("utf-8"), SESSION_TOKEN.encode("utf-8")):
+            self._send_json({"error": "页面令牌已失效（服务可能已重启），请刷新页面后重试", "code": "bad_token"}, 403)
+            return False
+        return True
 
     def do_GET(self):
+        if not self._host_ok():
+            self._send_json({"error": "非法 Host，请通过 http://127.0.0.1 访问", "code": "bad_host"}, 403)
+            return
         if self.path in ("/", "/index.html"):
-            html = HTML_PATH.read_bytes()
+            meta = f'<meta name="p2f-token" content="{SESSION_TOKEN}">\n</head>'.encode("utf-8")
+            html = HTML_PATH.read_bytes().replace(b"</head>", meta, 1)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(html)))
             self.end_headers()
             self.wfile.write(html)
@@ -463,16 +455,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        elif self.path == "/api/settings":
-            try:
-                if body.get("reset"):
-                    saved = save_runtime_settings(DEFAULT_RUNTIME_SETTINGS)
-                else:
-                    saved = save_runtime_settings(body.get("settings") or body)
-                self._send_json({"ok": True, "settings": saved})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-
         elif self.path == "/api/custom_logic":
             content = CUSTOM_LOGIC_PATH.read_text(encoding="utf-8") if CUSTOM_LOGIC_PATH.exists() else ""
             self._send_json({
@@ -483,6 +465,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._guard_post():
+            return
         try:
             body = self._read_json()
         except Exception as e:
@@ -490,16 +474,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/chat":
-            api_key = (body.get("api_key") or "").strip() or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-            base_url = (body.get("base_url") or "").strip() or os.environ.get("BASE_URL", "https://api.deepseek.com/v1")
+            api_key, base_url, ep_err = resolve_llm_endpoint(body)
             model = (body.get("model") or "").strip() or os.environ.get("MODEL", "deepseek-chat")
             request_id = (body.get("request_id") or "").strip()
             mode = (body.get("mode") or "auto").strip()
             fast_model = (body.get("fast_model") or "").strip()
             concise = body.get("concise", True) is not False
             user_messages = body.get("messages") or []
-            if not api_key:
-                self._send_json({"error": "请先在左下角「⚙ API 设置」填入 API Key（或在 .env 中配置 API_KEY）"}, 400)
+            if ep_err:
+                self._send_json({"error": ep_err}, 400)
                 return
             t0 = time.time()
             if request_id:
@@ -530,6 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, 500)
             finally:
                 if request_id:
+                    CANCELLED_REQUESTS.discard(request_id)
                     with PROGRESS_LOCK:
                         REQUEST_PROGRESS.pop(request_id, None)
 
@@ -540,10 +524,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
 
         elif self.path == "/api/models":
-            api_key = (body.get("api_key") or "").strip() or os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-            base_url = (body.get("base_url") or "").strip() or os.environ.get("BASE_URL", "https://api.deepseek.com/v1")
-            if not api_key:
-                self._send_json({"error": "请先填入 API Key 再拉取模型列表"}, 400)
+            api_key, base_url, ep_err = resolve_llm_endpoint(body)
+            if ep_err:
+                self._send_json({"error": ep_err}, 400)
                 return
             try:
                 import urllib.request
@@ -663,7 +646,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 UPDATE_STATE.update({"running": True, "status": "准备下载更新包…", "error": "", "done": False, "result": None})
 
-            dl_url = (body.get("download_url") or "").strip() or None
+            # 安全：下载地址只由服务端从 GitHub Releases API 获取，忽略请求体里的任何 URL
             preserve = body.get("preserve_user_files", True) is not False
 
             def _worker():
@@ -671,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
                     with UPDATE_LOCK:
                         UPDATE_STATE["status"] = msg
                 try:
-                    res = apply_update(download_url=dl_url, preserve_user_files=preserve, on_status=_on_status)
+                    res = apply_update(preserve_user_files=preserve, on_status=_on_status)
                     with UPDATE_LOCK:
                         UPDATE_STATE.update({
                             "running": False,
@@ -734,6 +717,7 @@ def main():
 
     port = int(os.environ.get("PORT", "8765"))
     url = f"http://127.0.0.1:{port}"
+    configure_allowed_hosts(port)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"P2F · PoE2 Foundry 已启动：{url}")
     print(f"已加载 {len(DB.mods)} 条词缀、{len(DB.uniques)} 件暗金、{len(DB.skills)} 颗技能宝石。按 Ctrl+C 退出。")

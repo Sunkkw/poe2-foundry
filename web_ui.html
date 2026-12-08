@@ -1133,6 +1133,24 @@
 <div id="hover-tooltip"></div>
 
 <script>
+/* 本地 API 安全令牌：服务端每次启动随机生成并注入到页面 <meta>，所有同源写请求自动携带 */
+(() => {
+  const token = document.querySelector('meta[name="p2f-token"]')?.content || "";
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const sameOrigin = (url.startsWith("/") && !url.startsWith("//")) || url.startsWith(location.origin + "/");
+    const method = String(init.method || (input && input.method) || "GET").toUpperCase();
+    if (sameOrigin && method !== "GET" && method !== "HEAD") {
+      const headers = new Headers(init.headers || {});
+      headers.set("X-P2F-Token", token);
+      if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+      init = { ...init, headers };
+    }
+    return nativeFetch(input, init);
+  };
+})();
+
 const PRESETS = {
   deepseek: {
     url: "https://api.deepseek.com/v1",
@@ -1602,7 +1620,6 @@ async function applyAppUpdate() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        download_url: LAST_UPDATE_INFO ? LAST_UPDATE_INFO.download_url : "",
         preserve_user_files: preserve,
       }),
     }).then(r => r.json());

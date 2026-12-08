@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict, deque
@@ -1713,42 +1714,66 @@ TOOLS = [
 # ---------------------------------------------------------------------------
 # 4. OpenAI 兼容 API 调用与 Agent 循环
 # ---------------------------------------------------------------------------
+RETRYABLE_HTTP_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
 def call_chat_api(
     base_url: str,
     api_key: str,
     model: str,
     messages: list,
-    tools: list,
-    tool_choice: str = "auto",
+    tools: list | None = None,
+    tool_choice: str | None = "auto",
     max_tokens: int | None = None,
     temperature: float | None = None,
+    retries: int = 2,
+    timeout: int = 120,
 ) -> dict:
+    """
+    调用 OpenAI 兼容 /chat/completions。
+    - tools 为空时不发送 tools / tool_choice（用于纯文本汇总）
+    - 429 / 5xx / 网络错误自动指数退避重试（默认最多重试 2 次）
+    """
     url = base_url.rstrip("/") + "/chat/completions"
     temp = load_runtime_settings()["temperature"] if temperature is None else temperature
-    payload = {
+    payload: dict = {
         "model": model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": tool_choice,
         "temperature": temp,
     }
+    if tools:
+        payload["tools"] = tools
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
     if max_tokens:
         payload["max_tokens"] = max_tokens
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"API 请求失败 HTTP {e.code}: {body}") from e
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(obj, dict) or not obj.get("choices"):
+                err = (obj or {}).get("error") if isinstance(obj, dict) else None
+                raise RuntimeError(f"API 返回格式异常：{json.dumps(err or obj, ensure_ascii=False)[:500]}")
+            return obj
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:2000]
+            last_err = RuntimeError(f"API 请求失败 HTTP {e.code}: {body}")
+            if e.code not in RETRYABLE_HTTP_CODES or attempt >= retries:
+                raise last_err from e
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            delay = float(retry_after) if (retry_after and retry_after.isdigit()) else 1.5 * (2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last_err = RuntimeError(f"API 网络错误：{e}")
+            if attempt >= retries:
+                raise last_err from e
+            delay = 1.5 * (2 ** attempt)
+        time.sleep(min(delay, 15.0))
+    raise last_err or RuntimeError("API 请求失败")
 
 
 def build_system_prompt(concise: bool = True) -> str:
@@ -1931,26 +1956,19 @@ def run_agent_turn(
     base_url: str,
     api_key: str,
     model: str,
-    max_steps: int = 8,
+    max_steps: int | None = None,
 ) -> str:
-    for _ in range(max_steps):
-        data = call_chat_api(base_url, api_key, model, messages, TOOLS)
-        msg = data["choices"][0]["message"]
-        messages.append(msg)
-        tool_calls = msg.get("tool_calls")
-        if not tool_calls:
-            return msg.get("content", "")
-        for tc in tool_calls:
-            fn_name = tc["function"]["name"]
-            fn_args = json.loads(tc["function"].get("arguments") or "{}")
-            print(f"  [调用工具] {fn_name}({json.dumps(fn_args, ensure_ascii=False)})")
-            tool_result = dispatch_tool(db, fn_name, fn_args)
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "content": tool_result,
-            })
-    return "（工具调用轮次超过上限，请缩小问题范围后重试）"
+    from agent_loop import run_tool_loop  # 延迟导入，避免循环依赖
+
+    rs = load_runtime_settings()
+    res = run_tool_loop(
+        db, messages, TOOLS,
+        base_url=base_url, api_key=api_key, model=model,
+        max_steps=max_steps or rs["single_max_steps"],
+        require_tool_first=rs["require_tool_first"],
+        on_tool=lambda n, a: print(f"  [调用工具] {n}({json.dumps(a, ensure_ascii=False)})"),
+    )
+    return res.reply
 
 
 # ---------------------------------------------------------------------------

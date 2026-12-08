@@ -20,9 +20,9 @@ from agent_demo import (
     TOOLS,
     ModDatabase,
     call_chat_api,
-    dispatch_tool,
     load_runtime_settings,
 )
+from agent_loop import extract_reply, run_tool_loop
 
 TOOLS_BY_NAME = {t["function"]["name"]: t for t in TOOLS}
 
@@ -120,81 +120,6 @@ def build_expert_prompt(expert_key: str, concise: bool = True, for_multi: bool =
     raise ValueError(f"Unknown expert: {expert_key}")
 
 
-def _extract_skill_refs(fn_name: str, result_obj: dict, tool_skills: dict):
-    if fn_name == "get_skill_detail":
-        if result_obj.get("slug") and result_obj.get("name"):
-            tool_skills[result_obj["slug"]] = {
-                "slug": result_obj["slug"],
-                "name": result_obj["name"],
-                "category": result_obj.get("category", ""),
-            }
-    elif fn_name == "rank_skills_by_level":
-        for it in (result_obj.get("top_items") or []):
-            if it.get("slug") and it.get("name"):
-                tool_skills[it["slug"]] = {
-                    "slug": it["slug"],
-                    "name": it["name"],
-                    "category": it.get("category", ""),
-                }
-    elif fn_name == "search_skills":
-        for it in (result_obj.get("items") or []):
-            if it.get("slug") and it.get("name"):
-                tool_skills[it["slug"]] = {
-                    "slug": it["slug"],
-                    "name": it["name"],
-                    "category": it.get("category", ""),
-                }
-    elif fn_name == "search_mechanism":
-        for it in (result_obj.get("skills") or []):
-            if it.get("slug") and it.get("name"):
-                tool_skills[it["slug"]] = {
-                    "slug": it["slug"],
-                    "name": it["name"],
-                    "category": it.get("category", ""),
-                }
-
-
-def _summarize_tool(fn_name: str, result_obj: dict) -> dict:
-    if fn_name == "search_mods":
-        return {
-            "matched_raw_rows": result_obj.get("matched_raw_rows", 0),
-            "grouped_count": result_obj.get("grouped_count", 0),
-        }
-    if fn_name == "calc_mod_probability":
-        return {
-            "pool_mod_count": result_obj.get("pool_mod_count", 0),
-            "total_weight": result_obj.get("total_weight", 0),
-            "combined_probability_pct": result_obj.get("combined_probability_pct"),
-        }
-    if fn_name == "get_skill_detail":
-        return {
-            "name": result_obj.get("name"),
-            "level_rows": len((result_obj.get("level_effect") or {}).get("rows") or []),
-            "supported_by": len(result_obj.get("supported_by_names") or []),
-        }
-    if fn_name == "rank_skills_by_level":
-        top = result_obj.get("top_items") or []
-        return {
-            "scanned_gems": result_obj.get("scanned_gems", 0),
-            "top1": f"{top[0]['name']} ({top[0]['metric_value']})" if top else "-",
-        }
-    if fn_name == "search_mechanism":
-        s = {}
-        if "unique_matched_count" in result_obj:
-            s["uniques"] = result_obj["unique_matched_count"]
-        if "mod_matched_count" in result_obj:
-            s["mods"] = result_obj["mod_matched_count"]
-        if "skill_matched_count" in result_obj:
-            s["skills"] = result_obj["skill_matched_count"]
-        return s
-    if fn_name == "shortest_passive_path":
-        return {
-            "total_points": result_obj.get("total_points_required"),
-            "targets": result_obj.get("targets"),
-        }
-    return {"matched_count": result_obj.get("matched_count", 0)}
-
-
 def run_expert(
     db: ModDatabase,
     expert_key: str,
@@ -214,64 +139,40 @@ def run_expert(
         max_steps = rs["expert_max_steps"]
     meta = EXPERT_META[expert_key]
     tools = [TOOLS_BY_NAME[n] for n in meta["tools"]]
-    messages = [{"role": "system", "content": build_expert_prompt(expert_key, concise=concise, for_multi=for_multi)}] + task_messages
-    tool_trace = []
-    tool_skills = {}
-    last_passive_path = None
+    messages = [{"role": "system", "content": build_expert_prompt(expert_key, concise=concise, for_multi=for_multi)}] + list(task_messages)
     # 不设小额 max_tokens（deepseek-v4-pro 等推理模型的思考 token 计入 max_tokens，设小会导致正文为空）
     if on_progress:
         on_progress(f"[{meta['label']}] 正在查库…")
 
-    for step in range(max_steps):
-        if is_cancelled():
-            return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
-        tc_mode = "required" if (step == 0 and rs["require_tool_first"]) else "auto"
-        data = call_chat_api(base_url, api_key, model, messages, tools, tool_choice=tc_mode)
-        if is_cancelled():
-            return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
-        msg = data["choices"][0]["message"]
-        messages.append(msg)
-        tool_calls = msg.get("tool_calls")
-        if not tool_calls:
-            if on_progress:
-                on_progress(f"[{meta['label']}] ✓ 查库与整理完成（{len(tool_trace)} 次工具调用）")
-            return {
-                "expert": expert_key,
-                "label": meta["label"],
-                "reply": msg.get("content", ""),
-                "tool_trace": tool_trace,
-                "tool_skills": tool_skills,
-                "passive_path": last_passive_path,
-                "cancelled": False,
-            }
-        for tc in tool_calls:
-            if is_cancelled():
-                return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
-            fn_name = tc["function"]["name"]
-            fn_args = json.loads(tc["function"].get("arguments") or "{}")
-            if on_progress:
-                on_progress(f"[{meta['label']}] 调用 {fn_name}…")
-            # 强制专家范围内锁定 search_mechanism 的 scope，彻底杜绝串台
-            if fn_name == "search_mechanism":
-                if expert_key == "skill":
-                    fn_args["scope"] = "skills"
-                elif expert_key == "gear":
-                    fn_args["scope"] = "equipment"
-            result_str = dispatch_tool(db, fn_name, fn_args)
-            result_obj = json.loads(result_str)
-            _extract_skill_refs(fn_name, result_obj, tool_skills)
-            if fn_name == "shortest_passive_path" and not result_obj.get("error"):
-                last_passive_path = result_obj
-            tool_trace.append({"name": fn_name, "args": fn_args, "summary": _summarize_tool(fn_name, result_obj)})
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
+    def _scope_lock(fn_name: str, args: dict) -> dict:
+        # 强制专家范围内锁定 search_mechanism 的 scope，彻底杜绝串台
+        if fn_name == "search_mechanism":
+            if expert_key == "skill":
+                args["scope"] = "skills"
+            elif expert_key == "gear":
+                args["scope"] = "equipment"
+        return args
 
+    res = run_tool_loop(
+        db, messages, tools,
+        base_url=base_url, api_key=api_key, model=model,
+        max_steps=max_steps,
+        require_tool_first=rs["require_tool_first"],
+        is_cancelled=is_cancelled,
+        on_tool=(lambda n, a: on_progress(f"[{meta['label']}] 调用 {n}…")) if on_progress else None,
+        arg_override=_scope_lock,
+    )
+    if res.cancelled:
+        return {"expert": expert_key, "label": meta["label"], "reply": "", "tool_trace": res.tool_trace, "tool_skills": {}, "passive_path": None, "cancelled": True}
+    if on_progress:
+        on_progress(f"[{meta['label']}] ✓ 查库与整理完成（{len(res.tool_trace)} 次工具调用）")
     return {
         "expert": expert_key,
         "label": meta["label"],
-        "reply": "（该专家工具调用轮次达上限）",
-        "tool_trace": tool_trace,
-        "tool_skills": tool_skills,
-        "passive_path": last_passive_path,
+        "reply": res.reply,
+        "tool_trace": res.tool_trace,
+        "tool_skills": res.tool_skills,
+        "passive_path": res.passive_path,
         "cancelled": False,
     }
 
@@ -378,17 +279,8 @@ def synthesize_reports(
         {"role": "system", "content": synth_prompt},
         {"role": "user", "content": f"用户问题：{latest_q}\n\n以下是各专家查库报告：\n\n{reports_text}"},
     ]
-    import urllib.request
-    payload = {"model": model, "messages": msgs, "temperature": load_runtime_settings()["temperature"]}
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        m = json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]
-        return (m.get("content") or "").strip() or (m.get("reasoning_content") or "").strip() or "（模型返回空内容，请重试）"
+    data = call_chat_api(base_url, api_key, model, msgs, tools=None)
+    return extract_reply(data["choices"][0].get("message") or {})
 
 
 def run_multi_agent(
@@ -483,7 +375,18 @@ def run_multi_agent(
         futs = {ex.submit(_run_one, ek): ek for ek in experts}
         for fut in concurrent.futures.as_completed(futs):
             ek = futs[fut]
-            results_by_key[ek] = fut.result()
+            try:
+                results_by_key[ek] = fut.result()
+            except Exception as e:
+                # 单个专家失败不拖垮整体：记录错误，交给主控基于其余专家报告汇总
+                label = EXPERT_META[ek]["label"]
+                if on_progress:
+                    on_progress(f"[{label}] ✗ 查库失败：{str(e)[:80]}")
+                results_by_key[ek] = {
+                    "expert": ek, "label": label, "reply": f"（该专家查库失败：{str(e)[:200]}）",
+                    "tool_trace": [], "tool_skills": {}, "passive_path": None, "cancelled": False,
+                    "task": latest_q, "failed": True,
+                }
 
     if is_cancelled():
         return {"reply": "", "tool_trace": [], "tool_skills": [], "expert_trace": [], "cancelled": True}
@@ -507,6 +410,9 @@ def run_multi_agent(
             "tools": r["tool_trace"],
             "summary": r["reply"],
         })
+
+    if ordered_results and all(r.get("failed") for r in ordered_results):
+        raise RuntimeError("所有专家查库均失败：" + "；".join(r["reply"] for r in ordered_results))
 
     if on_progress:
         on_progress("主控构筑师正在汇总最终方案…")

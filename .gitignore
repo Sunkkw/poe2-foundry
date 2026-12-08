@@ -25,3 +25,6 @@ cache/
 
 # Local user-tuned runtime overrides (optional: uncomment to keep local only)
 # output/runtime_settings.json
+
+# Auto-update backups
+backup/
